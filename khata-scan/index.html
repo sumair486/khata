@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Khata Scan – photo to digital ledger</title>
+<style>
+:root{--paper:#eef3e8;--rule:#c5d6ba;--ink:#1c3556;--red:#b3362f;--green:#2d6a3e;--card:#fbfdf8;--mute:#5d6b5a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.5 Georgia,"Noto Naskh Arabic",serif;
+ background-image:repeating-linear-gradient(transparent 0 31px,var(--rule) 31px 32px)}
+main{max-width:720px;margin:0 auto;padding:20px 16px 60px 28px;border-left:2px solid var(--red);min-height:100vh;background:rgba(238,243,232,.88)}
+h1{font-size:2rem;margin:.2em 0 0}
+.sub{color:var(--mute);margin:0 0 18px}
+button,input,select{font:inherit}
+button{cursor:pointer;border:1.5px solid var(--ink);background:var(--card);color:var(--ink);padding:8px 14px;border-radius:6px}
+button.primary{background:var(--ink);color:#fff}
+button.danger{border-color:var(--red);color:var(--red)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #e0a800;outline-offset:2px}
+input,select{border:1.5px solid var(--rule);background:#fff;padding:7px 9px;border-radius:6px;color:var(--ink);max-width:100%}
+.panel{background:var(--card);border:1.5px solid var(--rule);border-radius:8px;padding:14px;margin:14px 0}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.settings label{font-size:.9rem;color:var(--mute)}
+.total{display:flex;justify-content:space-between;align-items:baseline;font-size:1.1rem}
+.total b{font-size:1.9rem;color:var(--red)}
+.cust{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center}
+.cust h3{margin:0;font-size:1.15rem}
+.bal{font-size:1.25rem;font-weight:bold;color:var(--red)} .bal.clear{color:var(--green)}
+.hist{margin:8px 0 0;padding:0;list-style:none;font-size:.9rem;color:var(--mute);border-top:1px dashed var(--rule)}
+.hist li{display:flex;justify-content:space-between;padding:3px 0}
+table{width:100%;border-collapse:collapse} td{padding:3px 2px} td input{width:100%}
+#status{min-height:1.5em;color:var(--mute)} #status.err{color:var(--red)}
+.empty{color:var(--mute);text-align:center;padding:24px 0}
+</style>
+</head>
+<body>
+<main>
+<h1>Khata Scan</h1>
+<p class="sub">Photograph your ledger page. Get a clean digital khata and one-tap payment reminders.</p>
+
+<div class="panel settings row">
+  <label>Shop name <input id="shop" placeholder="Ali General Store"></label>
+  <label>Currency <input id="cur" value="Rs" size="4"></label>
+  <label>Reminder language <select id="lang"><option value="en">English</option><option value="ur">اردو</option></select></label>
+</div>
+
+<div class="panel">
+  <div class="row">
+    <button class="primary" id="scanBtn">Scan a ledger page</button>
+    <button id="addBtn">Add entry by hand</button>
+    <input type="file" id="file" accept="image/*" capture="environment" hidden>
+  </div>
+  <div id="status" role="status"></div>
+  <div id="review" hidden>
+    <p><b>Check these entries</b> – fix anything the AI misread, then save.</p>
+    <table id="rtable"></table>
+    <div class="row" style="margin-top:10px"><button class="primary" id="saveAll">Save to khata</button><button id="cancel">Discard</button></div>
+  </div>
+</div>
+
+<div class="panel total"><span>Total owed to you</span><b id="grand">0</b></div>
+<div id="list"></div>
+<div class="row" style="margin-top:20px"><button id="csv">Download CSV</button><button class="danger" id="wipe">Delete all data</button></div>
+<p class="sub" style="margin-top:14px">Your khata is stored only on this phone's browser. Ledger photos are sent to the AI just to be read, and are not kept.</p>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let db = { entries: [], phones: {}, shop: '', cur: 'Rs', lang: 'en' };
+try { db = { ...db, ...JSON.parse(localStorage.getItem('khata:v1') || '{}') }; } catch {}
+const save = () => { try { localStorage.setItem('khata:v1', JSON.stringify(db)); } catch {} };
+const key = n => n.trim().toLowerCase();
+const today = () => new Date().toISOString().slice(0, 10);
+const fmt = n => Number(n).toLocaleString();
+let draft = [];
+
+$('shop').value = db.shop; $('cur').value = db.cur; $('lang').value = db.lang;
+['shop','cur','lang'].forEach(id => $(id).onchange = () => { db.shop = $('shop').value; db.cur = $('cur').value || 'Rs'; db.lang = $('lang').value; save(); render(); });
+
+function status(msg, err) { $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
+
+// --- scan: shrink photo, send to /api/scan ---
+$('scanBtn').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  status('Reading your page…');
+  try {
+    const dataUrl = await shrink(f);
+    const r = await fetch('/api/scan', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ image: dataUrl.split(',')[1], mediaType: 'image/jpeg' }) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || 'Scan failed');
+    if (!j.entries.length) throw new Error('No entries found. Try a closer, brighter photo.');
+    draft = j.entries.map(x => ({ ...x, date: x.date || today() }));
+    status(''); showReview();
+  } catch (err) { status(err.message, true); }
+  e.target.value = '';
+};
+function shrink(file) {
+  return new Promise((ok, no) => {
+    const img = new Image();
+    img.onload = () => {
+      const s = Math.min(1, 1600 / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = img.width * s; c.height = img.height * s;
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      ok(c.toDataURL('image/jpeg', 0.82));
+    };
+    img.onerror = () => no(new Error('Could not open this image.'));
+    img.src = URL.createObjectURL(file);
+  });
+}
+
+// --- review table ---
+$('addBtn').onclick = () => { draft = [{ name: '', amount: '', type: 'credit', date: today(), note: '' }]; showReview(); };
+function showReview() {
+  $('review').hidden = false;
+  $('rtable').innerHTML = '<tr><td>Name</td><td>Amount</td><td>Type</td><td></td></tr>' + draft.map((d, i) => `
+    <tr><td><input data-i="${i}" data-k="name" value="${esc(d.name)}"></td>
+    <td><input data-i="${i}" data-k="amount" type="number" min="0" value="${esc(d.amount)}"></td>
+    <td><select data-i="${i}" data-k="type"><option value="credit"${d.type==='credit'?' selected':''}>Took on credit</option><option value="payment"${d.type==='payment'?' selected':''}>Paid back</option></select></td>
+    <td><button data-del="${i}" aria-label="Remove row">✕</button></td></tr>`).join('');
+}
+$('rtable').addEventListener('input', e => { const t = e.target; if (t.dataset.k) draft[t.dataset.i][t.dataset.k] = t.value; });
+$('rtable').addEventListener('click', e => { if (e.target.dataset.del !== undefined) { draft.splice(+e.target.dataset.del, 1); draft.length ? showReview() : $('review').hidden = true; } });
+$('cancel').onclick = () => { draft = []; $('review').hidden = true; };
+$('saveAll').onclick = () => {
+  const good = draft.filter(d => d.name.trim() && Number(d.amount) > 0);
+  good.forEach(d => db.entries.push({ id: Date.now() + Math.random(), name: d.name.trim(), amount: Number(d.amount), type: d.type, date: d.date, note: d.note || '' }));
+  save(); draft = []; $('review').hidden = true; status(good.length + ' entries saved.'); render();
+};
+
+// --- khata view ---
+function customers() {
+  const m = {};
+  db.entries.forEach(e => { const k = key(e.name); (m[k] ||= { name: e.name, bal: 0, items: [] });
+    m[k].bal += e.type === 'credit' ? e.amount : -e.amount; m[k].items.push(e); });
+  return Object.entries(m).sort((a, b) => b[1].bal - a[1].bal);
+}
+function render() {
+  const cs = customers();
+  $('grand').textContent = db.cur + ' ' + fmt(cs.reduce((s, [, c]) => s + Math.max(c.bal, 0), 0));
+  $('list').innerHTML = cs.length ? cs.map(([k, c]) => `
+    <div class="panel"><div class="cust"><div><h3>${esc(c.name)}</h3><small>${esc(db.phones[k] || 'no phone saved')}</small></div>
+    <div class="bal ${c.bal <= 0 ? 'clear' : ''}">${c.bal <= 0 ? 'Clear' : esc(db.cur) + ' ' + fmt(c.bal)}</div></div>
+    <div class="row" style="margin-top:8px">
+      <button class="primary" data-act="remind" data-k="${esc(k)}"${c.bal <= 0 ? ' disabled' : ''}>Send reminder</button>
+      <button data-act="pay" data-k="${esc(k)}">Got payment</button>
+      <button data-act="credit" data-k="${esc(k)}">New credit</button>
+      <button data-act="phone" data-k="${esc(k)}">Phone</button></div>
+    <ul class="hist">${c.items.slice(-4).reverse().map(e => `<li><span>${esc(e.date)} ${esc(e.note)}</span><span>${e.type==='credit'?'+':'−'}${fmt(e.amount)}</span></li>`).join('')}</ul></div>`).join('')
+    : '<div class="empty">No entries yet. Scan a ledger page to begin.</div>';
+}
+$('list').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  const k = b.dataset.k, c = Object.fromEntries(customers())[k];
+  if (b.dataset.act === 'phone') { const p = prompt('WhatsApp number with country code (e.g. 923001234567)', db.phones[k] || ''); if (p !== null) { db.phones[k] = p.replace(/[^\d]/g, ''); save(); render(); } }
+  if (b.dataset.act === 'pay' || b.dataset.act === 'credit') {
+    const a = Number(prompt('Amount ' + db.cur + ':')); if (a > 0) { db.entries.push({ id: Date.now(), name: c.name, amount: a, type: b.dataset.act === 'pay' ? 'payment' : 'credit', date: today(), note: '' }); save(); render(); } }
+  if (b.dataset.act === 'remind') remind(k, c);
+});
+function remind(k, c) {
+  let p = db.phones[k];
+  if (!p) { p = (prompt('WhatsApp number with country code (e.g. 923001234567)') || '').replace(/[^\d]/g, ''); if (!p) return; db.phones[k] = p; save(); render(); }
+  const shop = db.shop || 'our shop', amt = db.cur + ' ' + fmt(c.bal);
+  const msg = db.lang === 'ur'
+    ? `السلام علیکم ${c.name}، ${shop} کی طرف سے نرم یاد دہانی: آپ کا باقی حساب ${amt} ہے۔ براہِ کرم سہولت سے ادا کر دیجیے۔ شکریہ!`
+    : `Assalam o Alaikum ${c.name}, a gentle reminder from ${shop}: your pending balance is ${amt}. Please pay when convenient. Thank you!`;
+  window.open('https://wa.me/' + p + '?text=' + encodeURIComponent(msg), '_blank');
+}
+
+$('csv').onclick = () => {
+  const rows = [['date','name','type','amount','note'], ...db.entries.map(e => [e.date, e.name, e.type, e.amount, e.note])];
+  const blob = new Blob([rows.map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'khata.csv'; a.click();
+};
+$('wipe').onclick = () => { if (confirm('Delete the whole khata from this phone?')) { db.entries = []; db.phones = {}; save(); render(); } };
+render();
+</script>
+</body>
+</html>
